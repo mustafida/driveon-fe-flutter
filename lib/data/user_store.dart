@@ -1,140 +1,152 @@
 // lib/data/user_store.dart
-//
-// Penyimpanan sederhana untuk status user + login Google (tanpa Firebase Auth dulu)
+import 'package:flutter/foundation.dart';
 
-import 'package:google_sign_in/google_sign_in.dart';
+import '../utils/api_client.dart';
 
-class UserStore {
+class AppUser {
+  final int id;
+  final String firstName;
+  final String lastName;
+  final String email;
+
+  const AppUser({
+    required this.id,
+    required this.firstName,
+    required this.lastName,
+    required this.email,
+  });
+
+  factory AppUser.fromJson(Map<String, dynamic> json) {
+    return AppUser(
+      id: (json['id'] as num).toInt(),
+      firstName: (json['first_name'] ?? '').toString(),
+      lastName: (json['last_name'] ?? '').toString(),
+      email: (json['email'] ?? '').toString(),
+    );
+  }
+}
+
+class UserStore extends ChangeNotifier {
   UserStore._();
-
-  /// singleton, panggil: UserStore.instance
   static final UserStore instance = UserStore._();
 
-  bool isLoggedIn = false;
+  AppUser? _user;
+  String? _token;
+  bool _loading = false;
+  String? _error;
 
-  String firstName = '';
-  String lastName = '';
-  String email = '';
-  String region = 'Pilih wilayah';
+  AppUser? get user => _user;
+  String? get token => _token;
+  bool get isLoggedIn => _token != null && _token!.isNotEmpty;
+  bool get loading => _loading;
+  String? get error => _error;
 
-  /// GoogleSignIn versi klasik
-  final GoogleSignIn _googleSignIn = GoogleSignIn();
-
-  String get fullName {
-    if (firstName.isEmpty && lastName.isEmpty) return 'Pengguna DriveOn';
-    if (lastName.isEmpty) return firstName;
-    return '$firstName $lastName';
+  Future<void> init() async {
+    _token = await ApiClient.instance.getToken();
+    if (isLoggedIn) {
+      await fetchProfile(silent: true);
+    }
   }
 
-  /// ===================== LOGIN GOOGLE =====================
-  ///
-  /// Dipanggil dari ProfileScreen._showLoginSheet()
-  /// Tombol "Lanjutkan Dengan Google"
-  Future<void> loginWithGoogle() async {
+  Future<void> register({
+    required String firstName,
+    required String lastName,
+    required String email,
+    required String password,
+  }) async {
+    _loading = true;
+    _error = null;
+    notifyListeners();
+
     try {
-      // Buka UI pilih akun Google
-      final GoogleSignInAccount? account = await _googleSignIn.signIn();
+      final json = await ApiClient.instance.post(
+        '/api/users/register',
+        body: {
+          'first_name': firstName,
+          'last_name': lastName,
+          'email': email,
+          'password': password,
+        },
+      );
 
-      // Kalau user batal / back, account bisa null
-      if (account == null) {
-        return;
-      }
+      final map = Map<String, dynamic>.from(json as Map);
+      final token = (map['token'] ?? '').toString();
+      if (token.isEmpty) throw ApiException('Token tidak ditemukan dari server');
 
-      // Berhasil login -> simpan status & data dasar
-      isLoggedIn = true;
+      await ApiClient.instance.setToken(token);
+      _token = token;
 
-      email = account.email;
-
-      final displayName = account.displayName?.trim() ?? '';
-      if (displayName.isEmpty) {
-        // kalau tidak ada nama, kasih default
-        firstName = 'Pengguna';
-        lastName = 'DriveOn';
-      } else {
-        final parts = displayName.split(' ');
-        firstName = parts.first;
-        lastName =
-            parts.length > 1 ? parts.sublist(1).join(' ') : '';
-      }
+      final userJson = Map<String, dynamic>.from(map['user'] ?? {});
+      _user = AppUser.fromJson(userJson);
     } catch (e) {
-      // Kalau gagal login, jangan bikin app crash
-      isLoggedIn = false;
+      _error = e.toString();
+      rethrow;
+    } finally {
+      _loading = false;
+      notifyListeners();
     }
   }
 
-  /// ===================== EMAIL (DUMMY) =====================
-  ///
-  /// Supaya layar auth email kamu nggak error.
-  /// Nanti kalau mau, tinggal diganti pakai Firebase Auth / backend beneran.
-
-  Future<void> signInWithEmail({
+  Future<void> login({
     required String email,
     required String password,
   }) async {
-    isLoggedIn = true;
-    this.email = email;
-    if (firstName.isEmpty && lastName.isEmpty) {
-      firstName = 'Pengguna';
-      lastName = 'DriveOn';
-    }
-  }
+    _loading = true;
+    _error = null;
+    notifyListeners();
 
-  Future<void> registerWithEmail({
-    required String email,
-    required String password,
-    String? firstName,
-    String? lastName,
-  }) async {
-    isLoggedIn = true;
-    this.email = email;
-    if (firstName != null && firstName.isNotEmpty) {
-      this.firstName = firstName;
-    } else if (this.firstName.isEmpty) {
-      this.firstName = 'Pengguna';
-    }
-
-    if (lastName != null && lastName.isNotEmpty) {
-      this.lastName = lastName;
-    } else if (this.lastName.isEmpty) {
-      this.lastName = 'DriveOn';
-    }
-  }
-
-  /// ===================== PROFIL & LOGOUT =====================
-
-  void updateProfile({
-    String? firstName,
-    String? lastName,
-    String? email,
-    String? region,
-  }) {
-    if (firstName != null) this.firstName = firstName;
-    if (lastName != null) this.lastName = lastName;
-    if (email != null) this.email = email;
-    if (region != null) this.region = region;
-  }
-
-  /// Logout lokal + usahakan juga signOut dari Google
-  Future<void> logoutGoogle() async {
     try {
-      await _googleSignIn.signOut();
-    } catch (_) {
-      // kalau gagal signOut di plugin, abaikan saja
+      final json = await ApiClient.instance.post(
+        '/api/users/login',
+        body: {'email': email, 'password': password},
+      );
+
+      final map = Map<String, dynamic>.from(json as Map);
+      final token = (map['token'] ?? '').toString();
+      if (token.isEmpty) throw ApiException('Token tidak ditemukan dari server');
+
+      await ApiClient.instance.setToken(token);
+      _token = token;
+
+      final userJson = Map<String, dynamic>.from(map['user'] ?? {});
+      _user = AppUser.fromJson(userJson);
+    } catch (e) {
+      _error = e.toString();
+      rethrow;
+    } finally {
+      _loading = false;
+      notifyListeners();
     }
-    logout();
   }
 
-  void logout() {
-    isLoggedIn = false;
-    firstName = '';
-    lastName = '';
-    email = '';
-    region = 'Pilih wilayah';
+  Future<void> fetchProfile({bool silent = false}) async {
+    if (!silent) {
+      _loading = true;
+      _error = null;
+      notifyListeners();
+    }
+
+    try {
+      final json = await ApiClient.instance.get('/api/users/me', auth: true);
+      _user = AppUser.fromJson(Map<String, dynamic>.from(json as Map));
+    } catch (e) {
+      _error = e.toString();
+      // kalau token invalid, auto logout biar ga nyangkut
+      await logout();
+    } finally {
+      if (!silent) {
+        _loading = false;
+        notifyListeners();
+      } else {
+        notifyListeners();
+      }
+    }
   }
 
-  void deleteAccount() {
-    // Untuk sekarang sama seperti logout,
-    // nanti kalau sudah ada backend bisa ditambah logika hapus akun.
-    logout();
+  Future<void> logout() async {
+    _user = null;
+    _token = null;
+    await ApiClient.instance.setToken(null);
+    notifyListeners();
   }
 }

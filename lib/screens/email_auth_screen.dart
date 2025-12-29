@@ -1,5 +1,11 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
-import '../data/user_store.dart';
+import 'package:http/http.dart' as http;
+
+import '../utils/api_config.dart';
+import '../utils/token_storage.dart';
+import 'home_screen.dart';
 
 class EmailAuthScreen extends StatefulWidget {
   const EmailAuthScreen({super.key});
@@ -9,183 +15,147 @@ class EmailAuthScreen extends StatefulWidget {
 }
 
 class _EmailAuthScreenState extends State<EmailAuthScreen> {
-  final _userStore = UserStore.instance;
-
-  bool _isLoginMode = true;
-  bool _isLoading = false;
-
   final _formKey = GlobalKey<FormState>();
+  final _firstName = TextEditingController();
+  final _lastName = TextEditingController();
+  final _email = TextEditingController();
+  final _password = TextEditingController();
 
-  final _firstNameController = TextEditingController();
-  final _lastNameController = TextEditingController();
-  final _emailController = TextEditingController();
-  final _passwordController = TextEditingController();
+  bool _isLogin = true;
+  bool _loading = false;
 
   @override
   void dispose() {
-    _firstNameController.dispose();
-    _lastNameController.dispose();
-    _emailController.dispose();
-    _passwordController.dispose();
+    _firstName.dispose();
+    _lastName.dispose();
+    _email.dispose();
+    _password.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
 
-    setState(() => _isLoading = true);
+    setState(() => _loading = true);
 
     try {
-      if (_isLoginMode) {
-        await _userStore.signInWithEmail(
-          email: _emailController.text.trim(),
-          password: _passwordController.text.trim(),
-        );
-      } else {
-        await _userStore.registerWithEmail(
-          email: _emailController.text.trim(),
-          password: _passwordController.text.trim(),
-          firstName: _firstNameController.text.trim(),
-          lastName: _lastNameController.text.trim(),
-        );
+      final email = _email.text.trim();
+      final password = _password.text;
+
+      final uri = Uri.parse(
+        '${ApiConfig.baseUrl}${_isLogin ? '/api/users/login' : '/api/users/register'}',
+      );
+
+      final body = _isLogin
+          ? {
+              'email': email,
+              'password': password,
+            }
+          : {
+              'first_name': _firstName.text.trim(),
+              'last_name': _lastName.text.trim(),
+              'email': email,
+              'password': password,
+            };
+
+      final res = await http.post(
+        uri,
+        headers: const {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: jsonEncode(body),
+      );
+
+      final json = jsonDecode(res.body);
+
+      if (res.statusCode != 200 && res.statusCode != 201) {
+        final msg = (json is Map && json['message'] != null)
+            ? json['message'].toString()
+            : 'Gagal ${_isLogin ? 'login' : 'register'}';
+        throw Exception(msg);
       }
 
+      // Backend kamu kirim: { message, token, user }
+      final token = (json is Map) ? (json['token']?.toString() ?? '') : '';
+      if (token.isEmpty) throw Exception('Token kosong dari server');
+
+      await TokenStorage.saveToken(token);
+
       if (!mounted) return;
-      Navigator.pop(context);
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(builder: (_) => const HomeScreen()),
+        (_) => false,
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Gagal ${_isLoginMode ? "masuk" : "daftar"}: $e'),
-        ),
+        SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
       );
     } finally {
-      if (mounted) {
-        setState(() => _isLoading = false);
-      }
+      if (mounted) setState(() => _loading = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    const primaryBlue = Color(0xFF0066FF);
-
     return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: AppBar(
-        title: Text(
-          _isLoginMode ? 'Masuk dengan Email' : 'Daftar dengan Email',
-          style: const TextStyle(
-            color: Colors.black,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        centerTitle: true,
-        backgroundColor: Colors.white,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.black),
-      ),
+      appBar: AppBar(title: Text(_isLogin ? 'Login' : 'Register')),
       body: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        padding: const EdgeInsets.all(16),
         child: Form(
           key: _formKey,
           child: Column(
             children: [
-              if (!_isLoginMode) ...[
+              if (!_isLogin) ...[
                 TextFormField(
-                  controller: _firstNameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Nama Depan',
-                  ),
-                  validator: (v) {
-                    if (v == null || v.trim().isEmpty) {
-                      return 'Nama depan wajib diisi';
-                    }
-                    return null;
-                  },
+                  controller: _firstName,
+                  decoration: const InputDecoration(labelText: 'First Name'),
+                  validator: (v) =>
+                      (v == null || v.trim().isEmpty) ? 'Wajib diisi' : null,
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
-                  controller: _lastNameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Nama Belakang (opsional)',
-                  ),
+                  controller: _lastName,
+                  decoration: const InputDecoration(labelText: 'Last Name'),
                 ),
                 const SizedBox(height: 12),
               ],
               TextFormField(
-                controller: _emailController,
-                decoration: const InputDecoration(
-                  labelText: 'Email',
-                ),
-                keyboardType: TextInputType.emailAddress,
-                validator: (v) {
-                  if (v == null || v.trim().isEmpty) {
-                    return 'Email wajib diisi';
-                  }
-                  if (!v.contains('@')) {
-                    return 'Email tidak valid';
-                  }
-                  return null;
-                },
+                controller: _email,
+                decoration: const InputDecoration(labelText: 'Email'),
+                validator: (v) =>
+                    (v == null || !v.contains('@')) ? 'Email tidak valid' : null,
               ),
               const SizedBox(height: 12),
               TextFormField(
-                controller: _passwordController,
-                decoration: const InputDecoration(
-                  labelText: 'Password',
-                ),
+                controller: _password,
+                decoration: const InputDecoration(labelText: 'Password'),
                 obscureText: true,
-                validator: (v) {
-                  if (v == null || v.length < 6) {
-                    return 'Minimal 6 karakter';
-                  }
-                  return null;
-                },
+                validator: (v) =>
+                    (v == null || v.length < 6) ? 'Min 6 karakter' : null,
               ),
               const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
-                  onPressed: _isLoading ? null : _submit,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: primaryBlue,
-                    minimumSize: const Size.fromHeight(46),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(26),
-                    ),
+                  onPressed: _loading ? null : _submit,
+                  child: Text(
+                    _loading
+                        ? 'Loading...'
+                        : (_isLogin ? 'Login' : 'Register'),
                   ),
-                  child: _isLoading
-                      ? const SizedBox(
-                          height: 20,
-                          width: 20,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
-                          ),
-                        )
-                      : Text(
-                          _isLoginMode ? 'Masuk' : 'Daftar',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
                 ),
               ),
-              const SizedBox(height: 12),
               TextButton(
-                onPressed: _isLoading
+                onPressed: _loading
                     ? null
-                    : () {
-                        setState(() {
-                          _isLoginMode = !_isLoginMode;
-                        });
-                      },
+                    : () => setState(() => _isLogin = !_isLogin),
                 child: Text(
-                  _isLoginMode
-                      ? 'Belum punya akun? Daftar'
-                      : 'Sudah punya akun? Masuk',
+                  _isLogin
+                      ? 'Belum punya akun? Register'
+                      : 'Sudah punya akun? Login',
                 ),
               ),
             ],

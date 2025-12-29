@@ -1,24 +1,20 @@
-// lib/screens/payment_screen.dart
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 
-import '../data/orders_store.dart';
-import '../models/order.dart';
+import '../utils/api_config.dart';
 import '../utils/format_price.dart';
+import '../utils/token_storage.dart';
 import 'payment_method_screen.dart';
 
 class PaymentScreen extends StatefulWidget {
-  /// daftar id order yang mau dibayar (bisa 1 atau lebih)
-  final List<String> orderIds;
-
-  /// kalau true => tampilkan kartu info order utama di atas
-  /// kalau false => hide (dipakai kalau datang dari tab Pesanan)
-  final bool showMainOrderCard;
+  final int orderId;
 
   const PaymentScreen({
     super.key,
-    required this.orderIds,
-    this.showMainOrderCard = true,
+    required this.orderId,
   });
 
   @override
@@ -26,72 +22,189 @@ class PaymentScreen extends StatefulWidget {
 }
 
 class _PaymentScreenState extends State<PaymentScreen> {
-  final OrdersStore _store = OrdersStore.instance;
+  static const primaryBlue = Color(0xFF0066FF);
 
-  late final List<Order> _orders;
+  bool _loading = true;
+  String? _error;
 
-  /// metode pembayaran terpilih (null = belum pilih)
-  String? _selectedMethod;
+  Map<String, dynamic>? _orderDetail;
+  List<PaymentChannel> _channels = [];
+
+  String? _selectedMethodCode; // contoh: QRIS2, OVO
 
   @override
   void initState() {
     super.initState();
-
-    // Ambil order berdasarkan id yang dikirim dari OrdersScreen / OrderDetail
-    _orders = widget.orderIds
-        .map((id) => _store.getById(id))
-        .whereType<Order>()
-        .toList();
+    _loadAll();
   }
 
-  int get _total {
-    int sum = 0;
-    for (final o in _orders) {
-      sum += o.total;
+  Future<Map<String, String>> _authHeaders() async {
+    final token = await TokenStorage.getToken();
+    if (token == null || token.isEmpty) {
+      throw Exception('Token belum ada. Login dulu ya.');
     }
-    return sum;
+    return {
+      'Authorization': 'Bearer $token',
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+    };
   }
 
-  String _dateText(DateTime d) =>
-      '${d.day} ${_monthName(d.month)} ${d.year} 12.00';
+  Future<void> _loadAll() async {
+    try {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
 
-  String _monthName(int m) {
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'Mei',
-      'Jun',
-      'Agu',
-      'Sep',
-      'Okt',
-      'Nov',
-      'Des',
-    ];
-    return months[m - 1];
+      final headers = await _authHeaders();
+
+      // 1) detail order
+      final odRes = await http.get(
+        Uri.parse('${ApiConfig.baseUrl}/api/orders/${widget.orderId}'),
+        headers: headers,
+      );
+      final odJson = jsonDecode(odRes.body);
+      if (odRes.statusCode != 200) {
+        throw Exception(odJson['message'] ?? 'Gagal ambil detail order');
+      }
+
+      // 2) channels
+      final chRes = await http.get(
+        Uri.parse('${ApiConfig.baseUrl}/api/payments/tripay/channels'),
+        headers: headers,
+      );
+      final chJson = jsonDecode(chRes.body);
+      if (chRes.statusCode != 200) {
+        throw Exception(chJson['message'] ?? 'Gagal ambil channel pembayaran');
+      }
+
+      final channels = (chJson as List)
+          .map((e) => PaymentChannel.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+      setState(() {
+        _orderDetail = odJson as Map<String, dynamic>;
+        _channels = channels;
+        _loading = false;
+      });
+    } catch (e) {
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  String _fmtDate(String isoOrAny) {
+    try {
+      final d = DateTime.parse(isoOrAny);
+      final hh = d.hour.toString().padLeft(2, '0');
+      final mm = d.minute.toString().padLeft(2, '0');
+      return '${d.day}/${d.month}/${d.year} $hh:$mm';
+    } catch (_) {
+      return isoOrAny;
+    }
+  }
+
+  Future<void> _openMethodPicker() async {
+    if (_channels.isEmpty) return;
+
+    final result = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PaymentMethodScreen(
+          channels: _channels,
+          initialCode: _selectedMethodCode,
+        ),
+      ),
+    );
+
+    if (!mounted) return;
+    if (result != null && result.isNotEmpty) {
+      setState(() => _selectedMethodCode = result);
+    }
+  }
+
+  Future<void> _confirmPayment() async {
+    try {
+      final headers = await _authHeaders();
+
+      final res = await http.post(
+        Uri.parse('${ApiConfig.baseUrl}/api/payments/tripay'),
+        headers: headers,
+        body: jsonEncode({
+          'orderId': widget.orderId,
+          'method': _selectedMethodCode,
+        }),
+      );
+
+      final json = jsonDecode(res.body);
+      if (res.statusCode != 200) {
+        throw Exception(json['error'] ?? json['message'] ?? 'Gagal membuat transaksi Tripay');
+      }
+
+      final checkoutUrl = String(json['checkoutUrl'] ?? '');
+      if (checkoutUrl.isEmpty) throw Exception('checkoutUrl kosong dari backend');
+
+      final uri = Uri.parse(checkoutUrl);
+      if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+        throw Exception('Gagal membuka checkoutUrl. Copy manual: $checkoutUrl');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal: $e')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    const primaryBlue = Color(0xFF0066FF);
-    final order = _orders.isNotEmpty ? _orders.first : null;
+    if (_loading) {
+      return const Scaffold(
+        backgroundColor: Colors.white,
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
 
-    // tampilkan kartu utama hanya kalau:
-    // - showMainOrderCard = true, dan
-    // - cuma ada 1 order
-    final bool showMainCard =
-        widget.showMainOrderCard && _orders.length == 1 && order != null;
+    if (_error != null) {
+      return Scaffold(
+        backgroundColor: Colors.white,
+        appBar: AppBar(
+          title: const Text('Selesaikan Pembayaran'),
+          centerTitle: true,
+        ),
+        body: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            children: [
+              Text(_error!, style: const TextStyle(color: Colors.red)),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                onPressed: _loadAll,
+                child: const Text('Coba lagi'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final od = _orderDetail!;
+    final car = (od['car'] as Map<String, dynamic>?);
+
+    final total = (od['total'] is num) ? (od['total'] as num).toInt() : 0;
+    final days = (od['days'] is num) ? (od['days'] as num).toInt() : 0;
+    final subtotal = (od['subtotal'] is num) ? (od['subtotal'] as num).toInt() : 0;
+    final tripFee = (od['tripFee'] is num) ? (od['tripFee'] as num).toInt() : 0;
 
     return Scaffold(
       backgroundColor: Colors.white,
       appBar: AppBar(
         title: const Text(
           'Selesaikan Pembayaran',
-          style: TextStyle(
-            color: Colors.black,
-            fontWeight: FontWeight.w700,
-          ),
+          style: TextStyle(color: Colors.black, fontWeight: FontWeight.w700),
         ),
         centerTitle: true,
         backgroundColor: Colors.white,
@@ -100,38 +213,48 @@ class _PaymentScreenState extends State<PaymentScreen> {
       ),
       body: Column(
         children: [
-          // ======== LIST + DETAIL + METODE (scrollable) ========
           Expanded(
             child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Kartu utama hanya kalau datang dari Home (showMainOrderCard = true)
-                  if (showMainCard) ...[
-                    _mainOrderCard(order!),
-                    const SizedBox(height: 16),
-                  ],
-
-                  // Jika ada lebih dari satu order, tampilkan kartu2 kecil tambahan
-                  if (_orders.length > 1) ...[
-                    for (final o in _orders)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: _miniOrderCard(o),
-                      ),
-                    const SizedBox(height: 4),
-                  ],
-
-                  // ----- DETAILS (subtotal, trip fee, total) -----
-                  const Text(
-                    'Details',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
+                  // card order
+                  Container(
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(24),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withOpacity(0.06),
+                          blurRadius: 10,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          String(car?['name'] ?? 'Mobil'),
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 10),
+                        Text('Tanggal Pinjam: ${_fmtDate(String(od['startDate'] ?? ''))}'),
+                        Text('Tanggal Kembali: ${_fmtDate(String(od['endDate'] ?? ''))}'),
+                        const SizedBox(height: 6),
+                        Text('Durasi: $days hari'),
+                      ],
                     ),
                   ),
+
+                  const SizedBox(height: 16),
+
+                  const Text('Details',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 8),
+
                   Container(
                     decoration: BoxDecoration(
                       color: Colors.white,
@@ -147,21 +270,18 @@ class _PaymentScreenState extends State<PaymentScreen> {
                     padding: const EdgeInsets.all(16),
                     child: Column(
                       children: [
-                        for (final o in _orders)
-                          _detailRow(
-                            left:
-                                'Rp.${formatPrice(o.car.pricePerDay)} × ${o.totalDays} hari',
-                            right: 'Rp.${formatPrice(o.subtotal)}',
-                          ),
                         _detailRow(
-                          left: 'Trip Free',
-                          right:
-                              'Rp.${formatPrice(_orders.fold<int>(0, (s, o) => s + o.tripFee))}',
+                          left: 'Sewa × $days hari',
+                          right: 'Rp.${formatPrice(subtotal)}',
+                        ),
+                        _detailRow(
+                          left: 'Trip Fee',
+                          right: 'Rp.${formatPrice(tripFee)}',
                         ),
                         const Divider(),
                         _detailRow(
                           left: 'Total',
-                          right: 'Rp.${formatPrice(_total)}',
+                          right: 'Rp.${formatPrice(total)}',
                           isBold: true,
                         ),
                       ],
@@ -170,19 +290,13 @@ class _PaymentScreenState extends State<PaymentScreen> {
 
                   const SizedBox(height: 16),
 
-                  // ----- METODE PEMBAYARAN -----
-                  const Text(
-                    'Metode Pembayaran',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
+                  const Text('Metode Pembayaran',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
                   const SizedBox(height: 8),
 
-                  // kalau belum pilih => tombol "Pilih Metode Pembayaran"
-                  if (_selectedMethod == null)
-                    Container(
+                  GestureDetector(
+                    onTap: _openMethodPicker,
+                    child: Container(
                       decoration: BoxDecoration(
                         color: Colors.white,
                         borderRadius: BorderRadius.circular(18),
@@ -194,253 +308,53 @@ class _PaymentScreenState extends State<PaymentScreen> {
                           ),
                         ],
                       ),
-                      padding: const EdgeInsets.all(12),
-                      child: SizedBox(
-                        width: double.infinity,
-                        child: ElevatedButton(
-                          onPressed: _openMethodPicker,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: primaryBlue,
-                            minimumSize: const Size.fromHeight(46),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(26),
-                            ),
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      child: Row(
+                        children: [
+                          Text(
+                            _selectedMethodCode ?? 'Pilih Metode Pembayaran',
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                           ),
-                          child: const Text(
-                            'Pilih Metode Pembayaran',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600,
-                            ),
+                          const Spacer(),
+                          Icon(
+                            _selectedMethodCode == null
+                                ? Icons.chevron_right
+                                : Icons.radio_button_checked,
+                            color: _selectedMethodCode == null ? Colors.grey : Colors.red,
                           ),
-                        ),
-                      ),
-                    )
-                  else
-                    // kalau sudah pilih => kartu putih + nama metode + radio merah
-                    GestureDetector(
-                      onTap: _openMethodPicker,
-                      child: Container(
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(18),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withOpacity(0.06),
-                              blurRadius: 10,
-                              offset: const Offset(0, 4),
-                            ),
-                          ],
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 14),
-                        child: Row(
-                          children: [
-                            Text(
-                              _selectedMethod!,
-                              style: const TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                            const Spacer(),
-                            const Icon(
-                              Icons.radio_button_checked,
-                              color: Colors.red,
-                              size: 20,
-                            ),
-                          ],
-                        ),
+                        ],
                       ),
                     ),
+                  ),
 
-                  const SizedBox(height: 28),
+                  const SizedBox(height: 24),
                 ],
               ),
             ),
           ),
 
-          // ======== TOTAL + KONFIRMASI (fixed di bawah) ========
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Column(
-              children: [
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed: null,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: primaryBlue,
-                      disabledBackgroundColor: primaryBlue,
-                      minimumSize: const Size.fromHeight(46),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(30),
-                      ),
-                    ),
-                    child: Text(
-                      'Total   Rp.${formatPrice(_total)}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+              child: SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: (_selectedMethodCode == null) ? null : _confirmPayment,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: primaryBlue,
+                    disabledBackgroundColor: Colors.grey,
+                    minimumSize: const Size.fromHeight(46),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(30),
                     ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton(
-                    onPressed:
-                        (_selectedMethod == null) ? null : _confirmPayment,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: primaryBlue,
-                      disabledBackgroundColor: Colors.grey,
-                      minimumSize: const Size.fromHeight(46),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(30),
-                      ),
-                    ),
-                    child: const Text(
-                      'Konfirmasi Pembayaran',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                  child: Text(
+                    'Bayar Rp.${formatPrice(total)}',
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
                   ),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 4),
-        ],
-      ),
-    );
-  }
-
-  // ---------- helper widgets ----------
-
-  /// Kartu utama di bagian atas: menampilkan mobil + tanggal pinjam & kembali
-  Widget _mainOrderCard(Order order) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(24),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.06),
-            blurRadius: 10,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  order.car.name,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                const Text(
-                  'Tanggal Pinjam',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                Text(
-                  _dateText(order.startDate),
-                  style: const TextStyle(fontSize: 12),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Tanggal Kembali',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                Text(
-                  _dateText(order.endDate),
-                  style: const TextStyle(fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          SizedBox(
-            height: 90,
-            child: Image.asset(
-              order.car.imagePath,
-              fit: BoxFit.contain,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// Kartu kecil per-order (kalau ada lebih dari 1 order)
-  Widget _miniOrderCard(Order order) {
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.06),
-            blurRadius: 8,
-            offset: const Offset(0, 4),
-          ),
-        ],
-      ),
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  order.car.name,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  'Tanggal Pinjam: ${_dateText(order.startDate)}',
-                  style: const TextStyle(fontSize: 11),
-                ),
-                Text(
-                  'Tanggal Kembali: ${_dateText(order.endDate)}',
-                  style: const TextStyle(fontSize: 11),
-                ),
-                Text(
-                  'Total: Rp ${formatPrice(order.total)}',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          SizedBox(
-            height: 60,
-            child: Image.asset(
-              order.car.imagePath,
-              fit: BoxFit.contain,
+              ),
             ),
           ),
         ],
@@ -467,42 +381,5 @@ class _PaymentScreenState extends State<PaymentScreen> {
         ],
       ),
     );
-  }
-
-  // ---------- actions ----------
-
-  Future<void> _openMethodPicker() async {
-    final result = await Navigator.push<String>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PaymentMethodScreen(
-          initialMethod: _selectedMethod,
-        ),
-      ),
-    );
-
-    if (!mounted) return;
-    if (result != null && result.isNotEmpty) {
-      setState(() {
-        _selectedMethod = result;
-      });
-    }
-  }
-
-  void _confirmPayment() {
-    for (final o in _orders) {
-      _store.markAsPaid(o.id);
-    }
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Pembayaran berhasil dengan metode $_selectedMethod',
-        ),
-      ),
-    );
-
-    // kembali ke home (root)
-    Navigator.popUntil(context, (route) => route.isFirst);
   }
 }

@@ -1,354 +1,201 @@
 // lib/screens/order_detail_screen.dart
-
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../data/orders_store.dart';
 import '../models/order.dart';
-import '../utils/format_price.dart';
-import 'payment_screen.dart';
 
-class OrderDetailScreen extends StatelessWidget {
-  final Order order;
+class OrderDetailScreen extends StatefulWidget {
+  final int orderId;
+  const OrderDetailScreen({super.key, required this.orderId});
 
-  const OrderDetailScreen({super.key, required this.order});
+  @override
+  State<OrderDetailScreen> createState() => _OrderDetailScreenState();
+}
 
-  String _dateText(DateTime d) => '${d.day} ${_monthName(d.month)} ${d.year}';
+class _OrderDetailScreenState extends State<OrderDetailScreen> {
+  final store = OrdersStore.instance;
+  Order? order;
+  String? error;
+  bool loading = true;
 
-  String _monthName(int m) {
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'Mei',
-      'Jun',
-      'Jul',
-      'Agu',
-      'Sep',
-      'Okt',
-      'Nov',
-      'Des'
-    ];
-    return months[m - 1];
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    try {
+      final o = await store.fetchOrderDetail(widget.orderId);
+      setState(() => order = o);
+    } catch (e) {
+      setState(() => error = e.toString());
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  Future<void> _payWithTripay() async {
+    // 1) ambil channel dari backend
+    List<Map<String, dynamic>> channels = [];
+    try {
+      channels = await store.fetchTripayChannels();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal ambil channel: $e')),
+      );
+      return;
+    }
+
+    if (!mounted) return;
+
+    // 2) pilih channel
+    final picked = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      showDragHandle: true,
+      builder: (_) {
+        return ListView.separated(
+          padding: const EdgeInsets.all(16),
+          itemCount: channels.length,
+          separatorBuilder: (_, __) => const Divider(height: 1),
+          itemBuilder: (ctx, i) {
+            final c = channels[i];
+            final name = (c['name'] ?? '').toString();
+            final code = (c['code'] ?? '').toString();
+            final group = (c['group'] ?? '').toString();
+            return ListTile(
+              title: Text(name),
+              subtitle: Text('$group • $code'),
+              onTap: () => Navigator.pop(ctx, c),
+            );
+          },
+        );
+      },
+    );
+
+    if (picked == null) return;
+
+    // 3) create transaction
+    try {
+      final checkoutUrl = await store.createTripayTransaction(
+        orderId: widget.orderId,
+        methodCode: picked['code'].toString(),
+      );
+
+      if (!mounted) return;
+
+      await showDialog(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Text('Checkout URL (Tripay)'),
+          content: SelectableText(checkoutUrl.isEmpty ? '-' : checkoutUrl),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: checkoutUrl));
+                if (!mounted) return;
+                Navigator.pop(context);
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Link dicopy ke clipboard')),
+                );
+              },
+              child: const Text('Copy'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Tutup'),
+            ),
+          ],
+        ),
+      );
+
+      // refresh detail biar status/payment url kebaca
+      await _load();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal buat transaksi: $e')),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    const primaryBlue = Color(0xFF0066FF);
-
-    final totalDays = order.totalDays;
-    final subtotal = order.subtotal;
-    final tripFee = order.tripFee;
-    final total = order.total;
-
-    final bool isUnpaid = order.status == OrderStatus.unpaid;
+    final o = order;
 
     return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: AppBar(
-        title: const Text(
-          'Detail pesanan',
-          style: TextStyle(
-            color: Colors.black,
-            fontWeight: FontWeight.w700,
-          ),
+      appBar: AppBar(title: const Text('Detail Pesanan')),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            if (loading) const Center(child: Padding(
+              padding: EdgeInsets.only(top: 24),
+              child: CircularProgressIndicator(),
+            )),
+            if (!loading && error != null) ...[
+              const SizedBox(height: 24),
+              Text('Error: $error'),
+            ],
+            if (!loading && o != null) ...[
+              Text(o.car?.name ?? 'Mobil', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 8),
+              Text('Order ID: ${o.id}'),
+              const SizedBox(height: 8),
+              Text('Tanggal: ${o.startDate.toLocal()}  →  ${o.endDate.toLocal()}'),
+              const SizedBox(height: 8),
+              Text('Lokasi jemput: ${o.pickupLocation}'),
+              if ((o.note ?? '').isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text('Catatan: ${o.note}'),
+              ],
+              const Divider(height: 32),
+              _Row(label: 'Status Order', value: o.status),
+              _Row(label: 'Status Payment', value: o.paymentStatus ?? '-'),
+              _Row(label: 'Metode', value: o.paymentMethod ?? '-'),
+              if (o.total != null) _Row(label: 'Total', value: 'Rp ${o.total}'),
+              if ((o.paymentCheckoutUrl ?? '').isNotEmpty) ...[
+                const SizedBox(height: 12),
+                const Text('Checkout URL:'),
+                SelectableText(o.paymentCheckoutUrl!),
+              ],
+              const SizedBox(height: 20),
+              if ((o.paymentStatus ?? '').toLowerCase() != 'paid')
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton(
+                    onPressed: _payWithTripay,
+                    child: const Text('Bayar (Tripay)'),
+                  ),
+                ),
+            ],
+          ],
         ),
-        centerTitle: true,
-        elevation: 0,
-        backgroundColor: Colors.white,
-        iconTheme: const IconThemeData(color: Colors.black),
-      ),
-      body: Column(
-        children: [
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const SizedBox(height: 12),
-                  Center(
-                    child: SizedBox(
-                      height: 200,
-                      child: Image.asset(
-                        order.car.imagePath,
-                        fit: BoxFit.contain,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  Text(
-                    order.car.name,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Rp. ${formatPrice(order.car.pricePerDay)}.00',
-                    style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 18),
-
-                  // KARTU TANGGAL + LOKASI + CATATAN
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(18),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.06),
-                          blurRadius: 10,
-                          offset: const Offset(0, 4),
-                        )
-                      ],
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    'Tanggal Pinjam',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    _dateText(order.startDate),
-                                    style: const TextStyle(fontSize: 13),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text(
-                                    'Tanggal Kembali',
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 6),
-                                  Text(
-                                    _dateText(order.endDate),
-                                    style: const TextStyle(fontSize: 13),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        const Divider(),
-                        const SizedBox(height: 8),
-
-                        // Lokasi penjemputan
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Lokasi:',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                order.pickupLocation.isEmpty
-                                    ? '-'
-                                    : order.pickupLocation,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-
-                        // Catatan
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Catatan:',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                order.note.isEmpty ? '-' : order.note,
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 20),
-
-                  const Text(
-                    'Detail Pembayaran',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(18),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.06),
-                          blurRadius: 10,
-                          offset: const Offset(0, 4),
-                        )
-                      ],
-                    ),
-                    child: Column(
-                      children: [
-                        _PayRow(
-                          left:
-                              'Rp. ${formatPrice(order.car.pricePerDay)} x $totalDays hari',
-                          right: 'Rp. ${formatPrice(subtotal)}',
-                        ),
-                        _PayRow(
-                          left: 'Trip Fee',
-                          right: 'Rp. ${formatPrice(tripFee)}',
-                        ),
-                        const Divider(),
-                        _PayRow(
-                          left: 'Total',
-                          right: 'Rp. ${formatPrice(total)}',
-                          isBold: true,
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  const SizedBox(height: 32),
-                ],
-              ),
-            ),
-          ),
-
-          // Tombol bawah HANYA kalau status = unpaid
-          if (isUnpaid)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () {
-                        // langsung arahkan ke Home dan hapus semua route sebelumnya
-                        Navigator.pushNamedAndRemoveUntil(
-                          context,
-                          '/home',
-                          (route) => false,
-                        );
-                      },
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size.fromHeight(48),
-                        side: const BorderSide(color: primaryBlue),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(30),
-                        ),
-                      ),
-                      child: const Text(
-                        'Tambah Pesanan',
-                        style: TextStyle(
-                          color: primaryBlue,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: ElevatedButton(
-                      onPressed: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => PaymentScreen(
-                              orderIds: [order.id],
-                            ),
-                          ),
-                        );
-                      },
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: primaryBlue,
-                        minimumSize: const Size.fromHeight(48),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(30),
-                        ),
-                      ),
-                      child: const Text(
-                        'Lanjut Pembayaran',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-        ],
       ),
     );
   }
 }
 
-class _PayRow extends StatelessWidget {
-  final String left;
-  final String right;
-  final bool isBold;
-
-  const _PayRow({
-    required this.left,
-    required this.right,
-    this.isBold = false,
-  });
+class _Row extends StatelessWidget {
+  final String label;
+  final String value;
+  const _Row({required this.label, required this.value});
 
   @override
   Widget build(BuildContext context) {
-    final style = TextStyle(
-      fontSize: 13,
-      fontWeight: isBold ? FontWeight.w700 : FontWeight.w500,
-    );
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(left, style: style),
-          Text(right, style: style),
+          SizedBox(width: 130, child: Text(label)),
+          Expanded(child: Text(value, style: const TextStyle(fontWeight: FontWeight.w600))),
         ],
       ),
     );

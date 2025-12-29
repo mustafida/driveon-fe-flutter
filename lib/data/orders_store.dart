@@ -1,82 +1,103 @@
 // lib/data/orders_store.dart
+import 'package:flutter/foundation.dart';
 
 import '../models/order.dart';
+import '../utils/api_client.dart';
 
-class OrdersStore {
+class OrdersStore extends ChangeNotifier {
   OrdersStore._();
-
-  /// singleton, panggil: OrdersStore.instance
   static final OrdersStore instance = OrdersStore._();
 
-  final List<Order> _orders = [];
+  final List<Order> _myOrders = [];
+  bool _loading = false;
+  String? _error;
 
-  /// hanya bisa dibaca dari luar
-  List<Order> get orders => List.unmodifiable(_orders);
+  List<Order> get myOrders => List.unmodifiable(_myOrders);
+  bool get loading => _loading;
+  String? get error => _error;
 
-  /// id sederhana: 1, 2, 3, ...
-  int _idCounter = 0;
+  Future<void> fetchMyOrders() async {
+    _loading = true;
+    _error = null;
+    notifyListeners();
 
-  String genId() {
-    _idCounter++;
-    return _idCounter.toString();
-  }
-
-  /// tambah pesanan baru
-  void addOrder(Order order) {
-    _orders.add(order);
-  }
-
-  /// cari order berdasarkan id
-  Order? getById(String id) {
     try {
-      return _orders.firstWhere((o) => o.id == id);
-    } catch (_) {
-      return null;
+      final json = await ApiClient.instance.get('/api/orders/my', auth: true);
+      final list = (json as List).cast<dynamic>();
+      _myOrders
+        ..clear()
+        ..addAll(list.map((e) => Order.fromMyOrdersJson(Map<String, dynamic>.from(e))));
+    } catch (e) {
+      _error = e.toString();
+    } finally {
+      _loading = false;
+      notifyListeners();
     }
   }
 
-  /// Hapus pesanan yang:
-  /// - status masih UNPAID
-  /// - dan waktu pembayaran sudah kadaluarsa (lebih dari 2 jam)
-  void removeExpiredUnpaid() {
-    _orders.removeWhere(
-      (o) => o.status == OrderStatus.unpaid && o.isPaymentExpired,
+  Future<Order> fetchOrderDetail(int orderId) async {
+    final json = await ApiClient.instance.get('/api/orders/$orderId', auth: true);
+    return Order.fromDetailJson(Map<String, dynamic>.from(json as Map));
+  }
+
+  Future<int> createOrder({
+    required int carId,
+    required DateTime startDate,
+    required DateTime endDate,
+    required String pickupLocation,
+    String? note,
+  }) async {
+    final json = await ApiClient.instance.post(
+      '/api/orders',
+      auth: true,
+      body: {
+        'car_id': carId,
+        'start_date': startDate.toIso8601String(),
+        'end_date': endDate.toIso8601String(),
+        'pickup_location': pickupLocation,
+        'note': note ?? '',
+      },
     );
+
+    final map = Map<String, dynamic>.from(json as Map);
+    final orderId = (map['orderId'] as num).toInt();
+
+    // refresh list biar langsung muncul
+    await fetchMyOrders();
+    return orderId;
   }
 
-  /// Dipanggil dari PaymentScreen ketika pembayaran berhasil:
-  /// store.markAsPaid(o.id);
-  ///
-  /// Ubah status dari UNPAID -> RENTED (Sedang disewa)
-  void markAsPaid(String id) {
-    final order = getById(id);
-    if (order == null) return;
-
-    order.status = OrderStatus.rented;
+  Future<void> submitReview({
+    required int orderId,
+    required int rating,
+    required String review,
+  }) async {
+    await ApiClient.instance.post(
+      '/api/orders/$orderId/review',
+      auth: true,
+      body: {'rating': rating, 'review': review},
+    );
+    await fetchMyOrders();
   }
 
-  /// Dipanggil dari tab "Untuk diulas" ketika user pilih bintang:
-  /// OrdersStore.instance.setRating(order.id, stars);
-  ///
-  /// - simpan rating (1–5)
-  /// - pindahkan status ke FINISHED (Selesai)
-  void setRating(String id, int rating) {
-    final order = getById(id);
-    if (order == null) return;
-
-    order.rating = rating;
-    order.status = OrderStatus.finished;
+  /// Tripay: create transaction untuk order ini
+  /// return checkoutUrl
+  Future<String> createTripayTransaction({
+    required int orderId,
+    required String methodCode,
+  }) async {
+    final json = await ApiClient.instance.post(
+      '/api/payments/tripay',
+      auth: true,
+      body: {'orderId': orderId, 'method': methodCode},
+    );
+    final map = Map<String, dynamic>.from(json as Map);
+    return (map['checkoutUrl'] ?? '').toString();
   }
 
-  /// Versi lama (biar kalau masih ada kode yang pakai setReviewed tidak error)
-  /// Kalau reviewed = true, kita anggap rating default = 5 & status FINISHED.
-  void setReviewed(String id, bool reviewed) {
-    final order = getById(id);
-    if (order == null) return;
-
-    if (reviewed) {
-      order.rating ??= 5;
-      order.status = OrderStatus.finished;
-    }
+  Future<List<Map<String, dynamic>>> fetchTripayChannels() async {
+    final json = await ApiClient.instance.get('/api/payments/tripay/channels');
+    final list = (json as List).cast<dynamic>();
+    return list.map((e) => Map<String, dynamic>.from(e)).toList();
   }
 }

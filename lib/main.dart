@@ -1,9 +1,7 @@
 // lib/main.dart
-
 import 'package:flutter/material.dart';
-import 'package:firebase_core/firebase_core.dart';
 
-import 'firebase_options.dart';
+import 'data/user_store.dart';
 import 'screens/splash_screen.dart';
 import 'screens/onboarding_screen.dart';
 import 'screens/home_screen.dart';
@@ -11,10 +9,8 @@ import 'screens/home_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Inisialisasi Firebase (pakai file firebase_options.dart dari flutterfire configure)
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
+  // init local storage token (SharedPreferences)
+  await UserStore.instance.init();
 
   runApp(const DriveOnApp());
 }
@@ -34,8 +30,6 @@ class DriveOnApp extends StatelessWidget {
           seedColor: const Color(0xFF0066FF),
         ),
       ),
-
-      /// MULAI dari Splash
       initialRoute: '/',
       routes: {
         '/': (context) => const SplashScreen(),

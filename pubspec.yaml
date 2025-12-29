@@ -13,8 +13,7 @@ dependencies:
 
   cupertino_icons: ^1.0.8
   shared_preferences: ^2.2.2
-  google_sign_in: ^6.2.1       # <— penting, ini yang bikin GoogleSignIn dikenal
-  firebase_core: ^3.6.0        # kalau kamu sudah punya firebase_options.dart, biarkan
+  url_launcher: ^6.3.0
 
 dev_dependencies:
   flutter_test:
